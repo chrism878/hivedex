@@ -15,6 +15,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/v1/nft/collections", get(collections))
         .route("/v1/nft/collections/{code}", get(collection))
         .route("/v1/nft/collections/{code}/nfts", get(nfts))
+        .route("/v1/nft/collections/{code}/templates", get(templates))
+        .route("/v1/nft/collections/{code}/templates/{id}", get(template))
         .route("/v1/nft/nfts/{code}/{id}", get(nft))
         .route("/v1/nft/accounts/{account}/nfts", get(owned))
         .route("/v1/nft/market", get(market))
@@ -87,7 +89,9 @@ async fn nft_status(State(st): State<AppState>) -> Reply {
             "blocks_behind": lib.saturating_sub(synced.unwrap_or(cfg.start_block - 1)), "state_root": root,
             "fee_account": fees.account, "fee_partner": fees.partner, "create_fee_raw": fees.create_fee_raw,
             "sale_fee_bps": cfg.sale_fee_bps, "hold_fee_bps": cfg.hold_fee_bps,
-            "token_hold_fee_raw": cfg.token_hold_fee_raw,
+            "token_hold_fee_raw": cfg.token_hold_fee_raw, "template_fee_raw": cfg.template_fee_raw,
+            "v2_block": cfg.v2_block, "v3_block": cfg.v3_block,
+            "any_token": lib >= cfg.v2_block, "unlimited": lib >= cfg.v3_block,
             "tokens": cfg.tokens.iter().map(|(symbol, decimals)| json!({"symbol": symbol, "decimals": decimals})).collect::<Vec<_>>(),
         }))
     })
@@ -120,6 +124,15 @@ async fn collection(State(st): State<AppState>, Path(code): Path<String>) -> Rep
 async fn nfts(State(st): State<AppState>, Path(code): Path<String>, Query(p): Query<Page>) -> Reply {
     let after = p.after.as_deref().and_then(|a| a.parse().ok()).unwrap_or(0);
     found("nfts", Some(ask(&st, move |c| c.nfts(&code, after, p.limit())).await?))
+}
+
+async fn templates(State(st): State<AppState>, Path(code): Path<String>, Query(p): Query<Page>) -> Reply {
+    let after = p.after.as_deref().and_then(|a| a.parse().ok()).unwrap_or(0);
+    found("templates", Some(ask(&st, move |c| c.templates(&code, after, p.limit())).await?))
+}
+
+async fn template(State(st): State<AppState>, Path((code, id)): Path<(String, u64)>) -> Reply {
+    found("template", ask(&st, move |c| c.template(&code, id)).await?)
 }
 
 async fn nft(State(st): State<AppState>, Path((code, id)): Path<(String, u64)>) -> Reply {

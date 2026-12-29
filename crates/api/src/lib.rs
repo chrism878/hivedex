@@ -852,6 +852,7 @@ async fn status(State(st): State<AppState>) -> Response {
                 "op_count": s.op_count,
                 "history_days": st.engine.history_days(),
                 "archive_mode": st.engine.history_days() == 0,
+                "nft_ledger": st.nft.is_some(),
                 "token_create_fee_hive_raw": SYMBOL_RESERVE_HIVE_RAW.to_string(),
                 "token_create_fee_account": TOKEN_CREATE_FEE_ACCOUNT,
                 "claim_fee_account": CLAIM_FEE_ACCOUNT,
@@ -1732,10 +1733,10 @@ mod tests {
         let app = build_router(st.clone());
         let (code, v) = get_json(&app, "/v1/nft/status").await;
         assert_eq!((code, &v["chain"], &v["blocks_behind"]), (StatusCode::OK, &json!("hivedex-nft-test"), &json!(1)));
-        for list in ["collections", "collections/STAR/nfts", "accounts/alice/nfts", "market?sort=low", "activity?account=alice"] {
+        for list in ["collections", "collections/STAR/nfts", "collections/STAR/templates", "accounts/alice/nfts", "market?sort=low", "activity?account=alice"] {
             assert_eq!(get_json(&app, &format!("/v1/nft/{list}")).await.0, StatusCode::OK, "{list}");
         }
-        for missing in ["collections/STAR", "nfts/STAR/1", "state-root/100", "snapshot"] {
+        for missing in ["collections/STAR", "collections/STAR/templates/1", "nfts/STAR/1", "state-root/100", "snapshot"] {
             assert_eq!(get_json(&app, &format!("/v1/nft/{missing}")).await.0, StatusCode::NOT_FOUND, "{missing}");
         }
         assert_eq!(get_json(&build_internal_router(st), "/v1/nft/snapshot").await.0, StatusCode::OK);

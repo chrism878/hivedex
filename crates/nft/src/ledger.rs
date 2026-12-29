@@ -20,4 +20,14 @@ impl TokenLedger for Engine {
         let ours = results.iter().find(|r| r.block_num == block_num && r.op_index == op_index);
         ours.map(|r| r.ok).ok_or(ChainError::HistoryGone(block_num))
     }
+
+    fn decimals(&self, block_num: u64, symbol: &str) -> Result<Option<u8>, ChainError> {
+        if self.synced_block()? < block_num {
+            return Err(ChainError::LedgerBehind(block_num));
+        }
+        // A token's decimals never change and tokens are never removed, so it doesn't matter how far
+        // ahead this ledger is.
+        let token = self.get_token(symbol)?;
+        Ok(token.filter(|t| t.created_block < block_num).map(|t| t.precision))
+    }
 }

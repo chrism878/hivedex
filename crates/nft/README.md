@@ -30,6 +30,8 @@ curl -s http://127.0.0.1:8080/v1/nft/state-root/BLOCK
 
 The same `state_root` at the same block means both worked out the same NFT ledger.
 
+`/v1/status` has `nft_ledger: true` on a node that keeps it, so a node list can show which ones do.
+
 ## Code
 
 | File | What's in it |
@@ -48,7 +50,8 @@ All under `/v1/nft`, with the same limits as the rest of the API:
 |---|---|
 | `/status` | How far along it is, its fingerprint, and the fees |
 | `/collections`, `/collections/CODE` | Collections. Lists take `?after=` and `?limit=` (100 at most) |
-| `/collections/CODE/nfts`, `/nfts/CODE/ID` | NFTs |
+| `/collections/CODE/nfts`, `/nfts/CODE/ID` | NFTs, with what their template gives them filled in |
+| `/collections/CODE/templates`, `/collections/CODE/templates/NUMBER` | Templates |
 | `/accounts/NAME/nfts` | What an account owns. Here `?after=` is `CODE/ID` |
 | `/market` | What's for sale. Takes `?code=`, `?currency=`, `?sort=new`, `low` or `high`, `?offset=` |
 | `/activity` | What went through or was refused, and why. Takes one of `?tx=`, `?account=`, `?nft=CODE/ID`, `?code=`, and `?before=SEQ` |
@@ -62,7 +65,7 @@ Up to 50 NFTs per action, and 8 KB. ID: `hivedex-nft`, or `hivedex-nft-test` for
 
 | Action | Who | Fields |
 |---|---|---|
-| `nft.create` | Whoever paid for the code | `code`, `max_supply`, `royalty_bps` (500 = 5%), `metadata`, `fields` |
+| `nft.create` | Whoever paid for the code | `code`, `max_supply` (1 to 1,000,000,000, or `null` for no limit), `royalty_bps` (500 = 5%), `metadata`, `fields` |
 | `nft.mint` | Creator or approved minters | `code`, `items`: `to`, `name`, `image`, `image_sha256`, `fields` |
 | `nft.transfer` | Owner | `nfts`: `code` and `id`, `to`, `memo` |
 | `nft.burn` | Owner | `nfts` |
@@ -75,6 +78,11 @@ Up to 50 NFTs per action, and 8 KB. ID: `hivedex-nft`, or `hivedex-nft-test` for
 | `nft.lower_limits` | Creator | `code`, `max_supply`, `royalty_bps` |
 | `nft.set_minter` | Creator | `code`, `account`, `allowed` |
 | `nft.close_minting` | Creator | `code` |
+| `nft.set_currencies` | Creator | `code`, `currencies`, such as `["HIVE", "LIMITLESS"]`, or `null` for all of them |
+| `nft.create_template` | Creator, with a fee | `code`, `name`, `image`, `image_sha256`, `fields`, `max_copies` |
+| `nft.set_template` | Creator, before the first copy | The same, plus `template` |
+| `nft.limit_template` | Creator | `code`, `template`, `max_copies` |
+| `nft.mint_template` | Creator or approved minters | `code`, `template`, `items`: `to`, `copies`, `fields` |
 
 Before `nft.create`, pay the creation fee with the memo `hivedex-nft-test:reserve:CODE`: two transfers in one Hive
 transaction, as described under "Who gets the fees". `nft.create` can go in that same transaction. The code is held for
@@ -97,6 +105,27 @@ Like Hive Engine data properties. The creator sets them up for the whole collect
 - Names are 1 to 25 letters and digits. `Level` and `level` count as the same name.
 - Not included yet: locking tokens inside NFTs, and lending.
 
+## Maximum supply
+
+A collection has a maximum supply, or none (`"max_supply": null`). One without a limit can be given one later with
+`nft.lower_limits`. After that it can only go down, never up or away. Leaving `max_supply` out of `nft.create` is
+refused. On the test chain this starts at block 112,882,000. Before that every collection needed a maximum of
+10,000,000 or less.
+
+## Templates
+
+Set a card up once, then mint copies of it by number. `{"op": "nft.mint_template", "code": "STAR", "template": 123,
+"items": [{"to": "pinkfloyd878", "copies": 3}]}` mints three. Templates are optional: `nft.mint` works as before.
+
+- **Fee:** 0.010 HIVE, half to each fee account, in the same Hive transaction as `nft.create_template`. Both transfers
+  have the memo `ID:template:CODE`. Two templates in one transaction need twice the fee in each transfer.
+- **Limit:** `max_copies`, or leave it out so only the collection's maximum supply applies. It can be lowered, or
+  added later, but never raised or removed. Burning a copy doesn't make room for another.
+- **Locked after the first copy:** the name, image and fields. Until then the creator can replace them.
+- **Fields:** a permanent field in the template is the same on every copy for good. The others are starting values,
+  and each copy can change them.
+- Each copy knows its `template` and its `copy` number. Its name and image are kept only in the template.
+
 ## Sales
 
 A listed NFT can't be sent or burned until it's sold or unlisted. Buying takes two transactions from the buyer:
@@ -106,10 +135,18 @@ A listed NFT can't be sent or burned until it's sold or unlisted. Buying takes t
    The node then lists, under `listing.hold.payments`, exactly who has to be paid what.
 2. **Pay:** one transaction with every one of those payments, each with the memo `ID:buy:CODE/NUMBER`.
 
-**Prices in HiveDEX tokens** work the same, for the tokens listed in `ChainConfig` (HASHSCORE and SWAP). Reserving
+**Prices in HiveDEX tokens** work the same, for any token on HiveDEX, from the block after it was created. The
+price is written with exactly as many decimals as the token has, and is at least 100 of its smallest unit. Reserving
 costs 0.010 HIVE. The payment is one HiveDEX `token.transfer_many` that pays everyone, with the same `buy` memo.
 Posting one proves nothing by itself, so the node checks its own token
 ledger for whether it went through.
+
+**Choosing currencies:** the creator can say which of HIVE, HBD and HiveDEX tokens the collection's NFTs can be sold for,
+and change it at any time. When one is removed, NFTs already listed in it can't be reserved until the owner lists them in
+another. A buyer who had already reserved one can still pay.
+
+Templates, any-token prices and choosing currencies start at block 112,874,000 on the test chain. Before that it took
+only HASHSCORE and SWAP. A node that updates later reads the NFT chain again from the start by itself.
 
 Never pay before the node shows the reservation: a payment that doesn't match one has already gone to the seller.
 A late payment still counts if nobody else has reserved the NFT and the seller hasn't changed the listing.
@@ -122,6 +159,7 @@ The market gets 1%, shared as below, the creator gets the royalty, and the selle
 |---|---|---|
 | New collection, 50 HIVE | 25 | 25 |
 | 1% of each sale | half | half |
+| New template, 0.010 HIVE | 0.005 | 0.005 |
 | Reserving an NFT, 0.1% | all | |
 
 The payer pays each account directly, so nobody holds the other's money or has to pay it out later. When an amount

@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "hivedex-nft"
-version = "0.9.3"
+version = "0.9.7"
 dependencies = [
  "blake3",
  "hex",

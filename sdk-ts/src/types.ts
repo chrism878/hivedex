@@ -135,6 +135,8 @@ export interface NodeStatus {
   op_count: number;
   history_days?: number;
   archive_mode?: boolean;
+  /** Whether this node also keeps the NFT test ledger (`/v1/nft/*`). */
+  nft_ledger?: boolean;
   token_create_fee_hive_raw?: string;
   token_create_fee_account?: string;
   claim_fee_account?: string;
