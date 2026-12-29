@@ -162,6 +162,19 @@ pub struct MarketFileConfig {
     /// Optional absolute ceiling price in HIVE/token (0 = no extra static cap beyond circulating budget cap).
     #[serde(default)]
     pub max_price_hive: Option<f64>,
+    /// Balance pricing: our price falls by about this many percent for every 1% of the HIVE budget
+    /// spent, and rises the same way with sales. Clamped to 1..=10; off when absent or 0. While on,
+    /// trades of others, the curation floor and `min_price_hive` do not move our price.
+    #[serde(default)]
+    pub balance_price_power: Option<f64>,
+    /// Never offer a batch of tokens for less than the bot paid for it (plus `min_spread_bps`).
+    #[serde(default)]
+    pub sell_only_at_profit: bool,
+    /// Sell stock beyond what balance pricing offers: 10% of it at a time, from just above cost and
+    /// dearer as it sells. The lower, the steeper: at 6, 12% dearer once half is sold. Clamped to
+    /// 1..=20; off when absent or 0, and without the two settings above.
+    #[serde(default)]
+    pub stock_sell_power: Option<f64>,
 }
 
 fn default_zero_str() -> String {
@@ -194,6 +207,9 @@ pub struct ResolvedMarketConfig {
     pub hp_floor_discount_ratio: f64,
     pub min_price_hive: f64,
     pub max_price_hive: f64,
+    pub balance_price_power: Option<f64>,
+    pub sell_only_at_profit: bool,
+    pub stock_sell_power: Option<f64>,
 }
 
 impl ResolvedMarketConfig {
@@ -296,6 +312,16 @@ impl ResolvedMarketConfig {
                 .max_price_hive
                 .filter(|p| p.is_finite() && *p > 0.0)
                 .unwrap_or(0.0),
+            balance_price_power: entry
+                .balance_price_power
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .map(|p| p.clamp(1.0, 10.0)),
+            sell_only_at_profit: entry.sell_only_at_profit,
+            stock_sell_power: entry
+                .stock_sell_power
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .filter(|_| entry.sell_only_at_profit && entry.balance_price_power.is_some_and(|b| b > 0.0))
+                .map(|p| p.clamp(1.0, 20.0)),
         })
     }
 }

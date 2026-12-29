@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -193,6 +194,108 @@ pub struct TokenMarketState {
     /// Cumulative realized profit (raw HIVE) swept externally (buyback + operator fee accounts).
     #[serde(default)]
     pub swept_profit_hive_raw: u128,
+    /// State of the `balance_price_power` and `sell_only_at_profit` settings.
+    #[serde(default)]
+    pub balance: BalanceState,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BalanceState {
+    /// HIVE from sales that has not moved the price yet.
+    #[serde(default)]
+    pub unpriced_sales_raw: u128,
+    /// Highest price among those sales, in raw HIVE per raw token.
+    #[serde(default)]
+    pub unpriced_sales_top: f64,
+    /// What the tokens in stock cost, grouped in 1% price steps, cheapest first. `None` until the
+    /// stock was counted, and while `sell_only_at_profit` is off.
+    #[serde(default)]
+    pub cost_lots: Option<BTreeMap<i32, CostLot>>,
+    /// Most tokens in stock since they were counted: `stock_sell_power` goes by the share left.
+    #[serde(default)]
+    pub stock_top_raw: u128,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CostLot {
+    pub hive_raw: u128,
+    pub tokens_raw: u128,
+}
+
+impl BalanceState {
+    /// Book tokens bought for `hive_raw`. Does nothing while costs are not tracked.
+    pub fn add_cost(&mut self, hive_raw: u128, tokens_raw: u128) {
+        let Some(lots) = self.cost_lots.as_mut() else {
+            return;
+        };
+        if hive_raw == 0 || tokens_raw == 0 {
+            return;
+        }
+        let step = ((hive_raw as f64 / tokens_raw as f64).ln() / 1.01f64.ln()).floor() as i32;
+        let lot = lots.entry(step).or_default();
+        lot.hive_raw = lot.hive_raw.saturating_add(hive_raw);
+        lot.tokens_raw = lot.tokens_raw.saturating_add(tokens_raw);
+        self.stock_top_raw = self.stock_top_raw.max(self.stock().1);
+    }
+
+    /// The HIVE paid for the tokens in stock, and their number. Zero while not counted.
+    pub fn stock(&self) -> (u128, u128) {
+        self.cost_lots.iter().flat_map(|lots| lots.values()).fold((0, 0), |(hive, tokens), l| {
+            (l.hive_raw.saturating_add(hive), l.tokens_raw.saturating_add(tokens))
+        })
+    }
+
+    /// Unit cost of the `nth` token in stock, cheapest first; of the dearest one past the end.
+    pub fn cost_of_nth(&self, mut nth: u128) -> f64 {
+        let mut cost = 0.0;
+        for lot in self.cost_lots.iter().flat_map(|lots| lots.values()) {
+            cost = lot.hive_raw as f64 / lot.tokens_raw as f64;
+            if nth <= lot.tokens_raw {
+                break;
+            }
+            nth -= lot.tokens_raw;
+        }
+        cost
+    }
+
+    /// Tokens that cost more than `unit_price` (raw HIVE per raw token). All while not counted.
+    pub fn tokens_costing_more(&self, unit_price: f64) -> u128 {
+        self.cost_lots.as_ref().map_or(u128::MAX, |lots| {
+            lots.values()
+                .filter(|l| l.hive_raw as f64 > unit_price * l.tokens_raw as f64)
+                .fold(0u128, |sum, l| sum.saturating_add(l.tokens_raw))
+        })
+    }
+}
+
+impl TokenMarketState {
+    /// Credit a sale from our ask ladder: budget first, anything above it is profit. The cheapest
+    /// stock counts as sold first.
+    pub fn credit_sale(&mut self, hive_raw: u128, tokens_raw: u128) {
+        let profit_raw = hive_raw.saturating_sub(self.net_hive_spent_raw);
+        self.net_hive_spent_raw = self.net_hive_spent_raw.saturating_sub(hive_raw);
+        self.pending_profit_hive_raw = self.pending_profit_hive_raw.saturating_add(profit_raw);
+
+        let b = &mut self.balance;
+        b.unpriced_sales_raw = b.unpriced_sales_raw.saturating_add(hive_raw);
+        if tokens_raw > 0 {
+            b.unpriced_sales_top = b.unpriced_sales_top.max(hive_raw as f64 / tokens_raw as f64);
+        }
+        b.stock_top_raw = b.stock_top_raw.max(b.stock().1);
+        let mut sold = tokens_raw;
+        while let Some(mut lot) = b.cost_lots.as_mut().filter(|_| sold > 0).and_then(|l| l.first_entry()) {
+            let lot_ref = lot.get_mut();
+            if lot_ref.tokens_raw <= sold {
+                sold -= lot_ref.tokens_raw;
+                lot.remove();
+            } else {
+                let cost = (lot_ref.hive_raw as f64 * (sold as f64 / lot_ref.tokens_raw as f64)) as u128;
+                lot_ref.hive_raw = lot_ref.hive_raw.saturating_sub(cost);
+                lot_ref.tokens_raw -= sold;
+                sold = 0;
+            }
+        }
+    }
 }
 
 /// Crash-safe embedded `redb` anti-double-pay ledger, Limit Buy book & isolated per-token MM state.
@@ -467,6 +570,7 @@ impl MmLedger {
             pending_profit_hive_raw: 0,
             compounded_profit_hive_raw: 0,
             swept_profit_hive_raw: 0,
+            balance: BalanceState::default(),
         };
         self.save_token_state(token, &fresh)?;
         Ok(fresh)
@@ -519,6 +623,7 @@ impl MmLedger {
                 pending_profit_hive_raw: 0,
                 compounded_profit_hive_raw: 0,
                 swept_profit_hive_raw: 0,
+                balance: BalanceState::default(),
             });
             st.extra_hive_budget_raw = st.extra_hive_budget_raw.saturating_add(hive_raw);
             let encoded = serde_json::to_string(&st)?;
@@ -538,6 +643,7 @@ impl MmLedger {
         legacy_event_id: u64,
         token: &str,
         hive_raw: u128,
+        tokens_raw: u128,
         fallback_initial_price: f64,
     ) -> Result<bool> {
         if hive_raw == 0 {
@@ -569,12 +675,9 @@ impl MmLedger {
                 pending_profit_hive_raw: 0,
                 compounded_profit_hive_raw: 0,
                 swept_profit_hive_raw: 0,
+                balance: BalanceState::default(),
             });
-            let profit_raw = hive_raw.saturating_sub(st.net_hive_spent_raw);
-            st.net_hive_spent_raw = st.net_hive_spent_raw.saturating_sub(hive_raw);
-            if profit_raw > 0 {
-                st.pending_profit_hive_raw = st.pending_profit_hive_raw.saturating_add(profit_raw);
-            }
+            st.credit_sale(hive_raw, tokens_raw);
             let encoded = serde_json::to_string(&st)?;
             ts.insert(token, encoded.as_str())?;
         }
@@ -1329,8 +1432,8 @@ mod tests {
         );
 
         // Ask-ladder sales replenish net_hive_spent_raw exactly once per L1 transfer.
-        assert!(ledger.credit_ask_fill_proceeds("tx9:0", 99, "TOKA", 2_000, 1.0).unwrap());
-        assert!(!ledger.credit_ask_fill_proceeds("tx9:0", 99, "TOKA", 2_000, 1.0).unwrap());
+        assert!(ledger.credit_ask_fill_proceeds("tx9:0", 99, "TOKA", 2_000, 0, 1.0).unwrap());
+        assert!(!ledger.credit_ask_fill_proceeds("tx9:0", 99, "TOKA", 2_000, 0, 1.0).unwrap());
         assert_eq!(ledger.load_or_init_token_state("TOKA", 1.0).unwrap().net_hive_spent_raw, 3_000);
     }
 
@@ -1371,9 +1474,9 @@ mod tests {
         assert_eq!(ledger.fill_refund_marker("bb:1", 5).unwrap().as_deref(), Some("deadbeef"));
 
         // Ask fills: a legacy event id stays processed; a tx key is processed once under any event id.
-        assert!(!ledger.credit_ask_fill_proceeds("cc:0", 77, "TOKA", 2_000, 1.0).unwrap());
-        assert!(ledger.credit_ask_fill_proceeds("dd:0", 78, "TOKA", 2_000, 1.0).unwrap());
-        assert!(!ledger.credit_ask_fill_proceeds("dd:0", 500, "TOKA", 2_000, 1.0).unwrap());
+        assert!(!ledger.credit_ask_fill_proceeds("cc:0", 77, "TOKA", 2_000, 0, 1.0).unwrap());
+        assert!(ledger.credit_ask_fill_proceeds("dd:0", 78, "TOKA", 2_000, 0, 1.0).unwrap());
+        assert!(!ledger.credit_ask_fill_proceeds("dd:0", 500, "TOKA", 2_000, 0, 1.0).unwrap());
     }
 
     #[test]
@@ -1485,11 +1588,11 @@ mod tests {
 
         // Selling back for 13.000 HIVE recovers 10.000 principal and records 3.000 realized profit.
         assert!(ledger
-            .credit_ask_fill_proceeds("tx1:0", 1, "SWAP", 13_000, 0.05)
+            .credit_ask_fill_proceeds("tx1:0", 1, "SWAP", 13_000, 0, 0.05)
             .unwrap());
         // Replay of the same ask fill is ignored.
         assert!(!ledger
-            .credit_ask_fill_proceeds("tx1:0", 1, "SWAP", 13_000, 0.05)
+            .credit_ask_fill_proceeds("tx1:0", 1, "SWAP", 13_000, 0, 0.05)
             .unwrap());
 
         let after_fill = ledger.load_or_init_token_state("SWAP", 0.05).unwrap();

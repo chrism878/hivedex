@@ -54,13 +54,16 @@ use crate::ledger::{
     LimitBidRecord, MmLedger, TokenMarketState, TokenProfitAllocation,
 };
 use crate::strategy::{
-    blend_fair_with_market_candles, build_market_ladder_with_context, compute_candle_market_anchor,
+    blend_fair_with_market_candles, cap_bids_to_hive, build_market_ladder_with_context, compute_candle_market_anchor,
+    add_stock_rungs, apply_unpriced_sales, cap_bids_below_own_asks, charge_balance_price,
     fair_step_limit, build_payout_transfer_payloads, compute_hp_adaptive_fair_price_with_vests,
     compute_twap_buyback_split, compute_twap_slice_hive_raw, limit_bid_unit_price_hive,
     parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan,
     TargetAskRung, STRATEGY_BID_ID_BASE,
 };
 
+/// How long a liquid HIVE reading may back a quote or an intent fill.
+const LIQUID_HIVE_MAX_AGE_SECS: u64 = 60;
 const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
 const MAX_POINTS_RESP_BYTES: usize = 64 * 1024;
 /// Minimum blocks remaining before `claim.expires_block` required to sign a buyback L1 fill.
@@ -447,6 +450,8 @@ struct SharedState {
     last_announce_attempt_unix: RwLock<u64>,
     /// Third-party solver accounts temporarily cooled down after letting a sweep intent expire unfilled.
     sweep_solver_cooldowns: RwLock<BTreeMap<String, u64>>,
+    /// `(liquid L1 HIVE, read at unix secs)`; `None` while unknown.
+    liquid_hive: RwLock<Option<(u128, u64)>>,
     last_poll_unix: AtomicU64,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
@@ -805,6 +810,32 @@ async fn verify_operator_signature(
     Ok(())
 }
 
+async fn refresh_liquid_hive(st: &SharedState) {
+    let reading = match st.hive.get_account_l1_balances(&st.account).await {
+        Ok((hive_raw, _)) => Some((hive_raw, now_unix_secs())),
+        Err(e) => {
+            warn!(error = %e, "failed to read liquid HIVE balance; not quoting or filling");
+            None
+        }
+    };
+    *st.liquid_hive.write().await = reading;
+}
+
+/// Liquid HIVE not already promised to an unconfirmed intent fill. `None` when it is not known,
+/// in which case nothing may be quoted or paid.
+async fn spendable_hive_raw(st: &SharedState) -> Option<u128> {
+    let (liquid, read_at) = (*st.liquid_hive.read().await)?;
+    if now_unix_secs().saturating_sub(read_at) > LIQUID_HIVE_MAX_AGE_SECS {
+        return None;
+    }
+    let pending = st.ledger.pending_intent_fills().ok()?;
+    Some(
+        pending
+            .iter()
+            .fold(liquid, |left, p| left.saturating_sub(p.hive_spent_raw)),
+    )
+}
+
 /// Collect all active bids for `token` (custom Keychain Limit Buys + live 10-level strategy bid ladder).
 async fn collect_combined_bids_for_token(
     st: &Arc<SharedState>,
@@ -1060,6 +1091,10 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
                     "effective_min_spread_bps": plan.effective_min_spread_bps,
                     "circuit_breaker_active": plan.circuit_breaker_active,
                     "bid_rungs": plan.bid_rungs.len(),
+                    "bids_total_hive": format_hive_l1(plan.bid_rungs.iter().map(|b| b.total_hive_raw).sum()),
+                    "balance_price_power": markets_cfg.get(sym).and_then(|c| c.balance_price_power),
+                    "sell_only_at_profit": markets_cfg.get(sym).is_some_and(|c| c.sell_only_at_profit),
+                    "stock_sell_power": markets_cfg.get(sym).and_then(|c| c.stock_sell_power),
                     "ask_rungs": plan.ask_rungs.len(),
                     "hive_budget_hive": format_hive_l1(budget_raw),
                     "extra_funded_hive": format_hive_l1(extra_raw),
@@ -1228,6 +1263,25 @@ async fn quote_handler(
                 )
                     .into_response();
             }
+            let Some(spendable) = spendable_hive_raw(&st).await else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "ok": false, "error": "Solver HIVE balance unavailable" })),
+                )
+                    .into_response();
+            };
+            if quoted_hive_raw > spendable {
+                let reason = format!(
+                    "Solver lacks liquid HIVE (available {}, quote {})",
+                    format_hive_l1(spendable),
+                    format_hive_l1(quoted_hive_raw),
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": reason })),
+                )
+                    .into_response();
+            }
             Json(json!({ "ok": true, "quote": m.quote })).into_response()
         }
         Ok(None) => {
@@ -1299,6 +1353,8 @@ async fn list_bids_handler(
         }
     }
 
+    // Never advertise more than the wallet can pay; show nothing while the balance is unknown.
+    let mut all_bids = cap_bids_to_hive(&all_bids, spendable_hive_raw(&st).await.unwrap_or(0));
     all_bids.sort_by(|a, b| {
         let pa = limit_bid_unit_price_hive(a);
         let pb = limit_bid_unit_price_hive(b);
@@ -1725,6 +1781,9 @@ fn build_auto_market_config(tok: &TokenRecord, seed_hive_raw: u128) -> ResolvedM
         // Never clamp floor upward above implied `seed_hive / max_whole` so solvency_cap governs high-supply tokens.
         min_price_hive: 0.0,
         max_price_hive: 0.0,
+        balance_price_power: None,
+        sell_only_at_profit: false,
+        stock_sell_power: None,
     }
 }
 
@@ -1965,6 +2024,12 @@ async fn sync_market_funding_and_fills(st: &Arc<SharedState>, now: u64) {
                     else {
                         continue;
                     };
+                    let tokens_raw = ev
+                        .details
+                        .get("token_amount")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(0);
                     let init_price = st
                         .markets
                         .read()
@@ -1981,6 +2046,7 @@ async fn sync_market_funding_and_fills(st: &Arc<SharedState>, now: u64) {
                         ev.event_id,
                         sym,
                         hive_raw,
+                        tokens_raw,
                         init_price,
                     ) {
                         info!(
@@ -2706,6 +2772,7 @@ fn select_affordable_missing_rungs<'a>(
 async fn reconcile_ask_ladder(
     st: &Arc<SharedState>,
     cfg: &ResolvedMarketConfig,
+    tok_st: &TokenMarketState,
     plan: &LadderPlan,
     token_precision: u8,
     liquid_tokens_raw: u128,
@@ -2731,6 +2798,11 @@ async fn reconcile_ask_ladder(
     // Match each existing open sell order to the closest unclaimed target rung within `reprice_drift_bps`
     let mut matched_target = vec![false; plan.ask_rungs.len()];
     let mut stale_order_ids = Vec::new();
+    let stock_raw = my_open_orders
+        .iter()
+        .fold(liquid_tokens_raw, |sum, o| sum.saturating_add(o.sell_available));
+    // Balance pricing relies on the size of its orders, so far too big ones are replaced as well.
+    let max_size_ratio = if cfg.balance_price_power.is_some() { 1.5 } else { f64::INFINITY };
 
     for order in my_open_orders {
         if order.sell_claimed > 0 {
@@ -2740,9 +2812,13 @@ async fn reconcile_ask_ladder(
         let ord_hive = (order.want_hive as f64) / 1_000.0;
         let ord_price = if ord_tok > 0.0 { ord_hive / ord_tok } else { 0.0 };
 
+        let below_cost = cfg.sell_only_at_profit && {
+            let too_dear = tok_st.balance.tokens_costing_more(ord_price * 1_000.0 / tok_scale);
+            stock_raw.saturating_sub(too_dear) < order.sell_available
+        };
         let mut found_match = false;
         for (idx, rung) in plan.ask_rungs.iter().enumerate() {
-            if matched_target[idx] {
+            if matched_target[idx] || below_cost {
                 continue;
             }
             let price_diff = ((ord_price - rung.price_hive).abs()) / rung.price_hive.max(1e-9);
@@ -2752,7 +2828,7 @@ async fn reconcile_ask_ladder(
                 0.0
             };
             // Keep existing order if price within drift tolerance AND > 50% of target rung size remains
-            if price_diff <= drift_frac && avail_ratio >= 0.50 {
+            if price_diff <= drift_frac && (0.50..=max_size_ratio).contains(&avail_ratio) {
                 matched_target[idx] = true;
                 found_match = true;
                 break;
@@ -4732,7 +4808,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                     .unwrap_or_default(),
                 _ => vec![],
             };
-            let hourly_candles: Vec<CandleRecord> = match st
+            let hourly_candles: Option<Vec<CandleRecord>> = match st
                 .rpc_client
                 .get(format!(
                     "{}/v1/markets/{}/candles?interval=1h&limit=24",
@@ -4745,15 +4821,27 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                     .json::<CandlesResp>()
                     .await
                     .map(|cr| cr.candles)
-                    .unwrap_or_default(),
-                _ => vec![],
+                    .ok(),
+                _ => None,
             };
+            let candles_known = hourly_candles.is_some();
+            let hourly_candles = hourly_candles.unwrap_or_default();
 
+            let mut state_changed =
+                apply_unpriced_sales(&eff_cfg, &mut tok_st, 10f64.powi(prec as i32));
             let prev_fair = tok_st.fair_price_hive;
+            // Balance pricing moves the price only with our own fills and sales: no candles and no
+            // floor leaves only the hard cap here.
+            let (price_floor, price_candles): (f64, &[CandleRecord]) =
+                if eff_cfg.balance_price_power.is_some() {
+                    (0.0, &[])
+                } else {
+                    (price_floor, &hourly_candles)
+                };
             let next_fair = blend_fair_with_market_candles(
                 prev_fair,
                 price_floor,
-                &hourly_candles,
+                price_candles,
                 status.synced_block,
                 rem_budget,
                 circ_supply_raw,
@@ -4829,6 +4917,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 .filter(|p| p.is_finite() && *p > 0.0)
                 .fold(None::<f64>, |acc, p| Some(acc.map_or(p, |m| m.min(p))));
 
+            let stock_known = !bal_map.is_empty() && my_orders_resp.is_some();
             let my_orders: Vec<OrderRecord> = my_orders_resp
                 .map(|r| r.orders)
                 .unwrap_or(orders_resp.orders)
@@ -4838,6 +4927,19 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             let locked_in_asks: u128 = my_orders.iter().map(|o| o.sell_available).sum();
             let total_tok_inv = liquid_raw.saturating_add(locked_in_asks);
 
+            if !eff_cfg.sell_only_at_profit {
+                state_changed |= tok_st.balance.cost_lots.take().is_some();
+            } else if tok_st.balance.cost_lots.is_none() && stock_known {
+                // Tokens already in stock have to earn back what this market still has out.
+                tok_st.balance.cost_lots = Some(BTreeMap::new());
+                tok_st.balance.stock_top_raw = 0;
+                tok_st.balance.add_cost(tok_st.net_hive_spent_raw, total_tok_inv);
+                state_changed = true;
+            }
+            if state_changed {
+                st.ledger.save_token_state(&eff_cfg.symbol, &tok_st)?;
+            }
+
             let candle_anchor_hive =
                 compute_candle_market_anchor(&hourly_candles, status.synced_block);
             let market_ask_floor_hive = match (candle_anchor_hive, best_external_ask_hive) {
@@ -4846,7 +4948,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 _ => None,
             };
 
-            let plan = build_market_ladder_with_context(
+            let mut plan = build_market_ladder_with_context(
                 &eff_cfg,
                 &tok_st,
                 prec,
@@ -4857,12 +4959,33 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 best_external_ask_hive,
                 market_ask_floor_hive,
             );
+            if eff_cfg.stock_sell_power.is_some() {
+                add_stock_rungs(
+                    &eff_cfg,
+                    &tok_st,
+                    &mut plan,
+                    prec,
+                    total_tok_inv,
+                    min_ask_hive_raw,
+                    candle_anchor_hive,
+                );
+                let own_ask_hive = my_orders
+                    .iter()
+                    .map(|o| ((o.want_hive as f64) / 1_000.0) / ((o.sell_total as f64) / tok_scale))
+                    .fold(None::<f64>, |acc, p| Some(acc.map_or(p, |m| m.min(p))));
+                cap_bids_below_own_asks(&eff_cfg, &mut plan, prec, own_ask_hive);
+            }
             next_ladders.insert(eff_cfg.symbol.clone(), plan.clone());
+            // Without the market price or our stock the steps alone could be too cheap: wait.
+            if eff_cfg.stock_sell_power.is_some() && !(candles_known && stock_known) {
+                continue;
+            }
 
             // Reconcile 10-level Ask Ladder on the HiveDEX Order Book (smart drift-threshold repricing)
             if let Err(e) = reconcile_ask_ladder(
                 st,
                 &eff_cfg,
+                &tok_st,
                 &plan,
                 prec,
                 liquid_raw,
@@ -4903,6 +5026,9 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
     if !st.curve_enabled && !st.limit_bids_enabled {
         return Ok(());
     }
+
+    // Read after the ticks above, which can move HIVE out of this account.
+    refresh_liquid_hive(st).await;
 
     // 2. Fill open 1-click sell intents designated to this solver. Query each allowed token separately at the
     //    API max (200) so a flood of dust intents on one token cannot push real intents out of the window.
@@ -5089,6 +5215,8 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             // Only charge strategy budget/flow & adjust strategy fair price when the fill actually
             // hit the strategy ladder (never let custom Limit Bids eat strategy budgets).
             if matched.used_strategy_ladder {
+                charge_balance_price(&mcfg, &mut tok_st, intent.min_hive);
+                tok_st.balance.add_cost(intent.min_hive, net_tokens_received);
                 tok_st.net_hive_spent_raw =
                     tok_st.net_hive_spent_raw.saturating_add(intent.min_hive);
                 tok_st.recent_flows.push(FlowSample {
@@ -5109,7 +5237,10 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 } else {
                     0.0
                 };
-                if exec_price > 0.0 && exec_price.is_finite() && exec_price < tok_st.fair_price_hive
+                if mcfg.balance_price_power.is_none()
+                    && exec_price > 0.0
+                    && exec_price.is_finite()
+                    && exec_price < tok_st.fair_price_hive
                 {
                     let ref_vol = ((mcfg.hive_budget_raw as f64) * 0.25).max(10_000.0);
                     let alpha = ((intent.min_hive as f64) / ref_vol).clamp(0.0, 0.30);
@@ -5164,6 +5295,19 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
                 warn!(intent_id = intent.intent_id, error = %e, "skipping intent: L1 history check failed");
                 continue;
             }
+        }
+
+        // Checked after the L1 history lookup, so an already-sent transfer is still recorded.
+        let spendable = spendable_hive_raw(st).await;
+        if !spendable.is_some_and(|hive| intent.min_hive <= hive) {
+            warn!(
+                intent_id = intent.intent_id,
+                token = %intent.token,
+                intent_min_hive = %format_hive_l1(intent.min_hive),
+                spendable_raw = ?spendable,
+                "skipping intent: not enough liquid HIVE"
+            );
+            continue;
         }
 
         if st.dry_run {
@@ -5223,6 +5367,10 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         let tx_id = match st.hive.broadcast_ops_before(&[op], key, Some(latest_head)).await {
             Ok(tx_id) => {
                 st.ledger.finalize_intent_fill(intent.intent_id, &tx_id)?;
+                // No longer pending, so take it off this tick's reading.
+                if let Some((liquid, _)) = st.liquid_hive.write().await.as_mut() {
+                    *liquid = liquid.saturating_sub(intent.min_hive);
+                }
                 tx_id
             }
             Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
@@ -5373,6 +5521,9 @@ async fn main() -> Result<()> {
             hp_floor_discount_ratio: None,
             min_price_hive: None,
             max_price_hive: None,
+            balance_price_power: None,
+            sell_only_at_profit: false,
+            stock_sell_power: None,
         };
         let resolved = ResolvedMarketConfig::from_file_entry(&entry, &StrategyDefaults::default())?;
         markets.insert(resolved.symbol.clone(), resolved);
@@ -5623,6 +5774,7 @@ async fn main() -> Result<()> {
         last_announce_tokens: RwLock::new(Vec::new()),
         last_announce_attempt_unix: RwLock::new(0),
         sweep_solver_cooldowns: RwLock::new(BTreeMap::new()),
+        liquid_hive: RwLock::new(None),
         last_poll_unix: AtomicU64::new(0),
         ledger,
         rpc_client,
@@ -5879,6 +6031,9 @@ mod tests {
             hp_floor_discount_ratio: 0.5,
             min_price_hive: 1e-6,
             max_price_hive: 0.0,
+            balance_price_power: None,
+            sell_only_at_profit: false,
+            stock_sell_power: None,
         };
         let ts = TokenMarketState {
             fair_price_hive: 0.001,
@@ -5891,6 +6046,7 @@ mod tests {
             pending_profit_hive_raw: 0,
             compounded_profit_hive_raw: 0,
             swept_profit_hive_raw: 0,
+            balance: Default::default(),
         };
         let eff = effective_market_config(&base, &ts);
         // Budget grows with authorized deposits, but risk caps MUST NOT scale upward!
@@ -5900,6 +6056,7 @@ mod tests {
         assert_eq!(eff.circuit_breaker_15m_hive_raw, 15_000);
     }
 
+    #[cfg(unix)]
     #[test]
     fn active_key_file_enforces_permissions_and_overrides_env() {
         use std::os::unix::fs::PermissionsExt;
@@ -6586,6 +6743,9 @@ mod tests {
             hp_floor_discount_ratio: 0.5,
             min_price_hive: 0.001,
             max_price_hive: 0.0,
+            balance_price_power: None,
+            sell_only_at_profit: false,
+            stock_sell_power: None,
         };
         let empty_ladder = LadderPlan {
             fair_price_hive: 0.01,
@@ -6715,5 +6875,433 @@ mod tests {
         );
         assert_eq!(check_to, "hive-swap-fees");
         assert_eq!(ops.len(), 2);
+    }
+
+    /// Mock Hive RPC and HiveDEX node on one local port. `liquid` is the account's L1 balance
+    /// string (`None`: the balance read fails); every broadcast is counted.
+    struct MockChain {
+        liquid: std::sync::Mutex<Option<String>>,
+        intents: Vec<serde_json::Value>,
+        broadcasts: std::sync::atomic::AtomicUsize,
+        /// Signed transactions, as sent.
+        sent: std::sync::Mutex<Vec<serde_json::Value>>,
+        /// `/v1/balances` reply (`None`: the read fails).
+        balances: std::sync::Mutex<Option<serde_json::Value>>,
+        orders: std::sync::Mutex<Vec<serde_json::Value>>,
+        /// `order.filled` events.
+        events: std::sync::Mutex<Vec<serde_json::Value>>,
+        /// Candles of the last hours (`None`: the read fails).
+        candles: std::sync::Mutex<Option<serde_json::Value>>,
+    }
+
+    async fn mock_hive_rpc(
+        State(chain): State<Arc<MockChain>>,
+        Json(req): Json<serde_json::Value>,
+    ) -> Response {
+        let result = match req["method"].as_str().unwrap_or_default() {
+            "condenser_api.get_accounts" => match chain.liquid.lock().unwrap().clone() {
+                Some(balance) => json!([{ "balance": balance, "hbd_balance": "0.000 HBD" }]),
+                None => return StatusCode::BAD_GATEWAY.into_response(),
+            },
+            "condenser_api.get_dynamic_global_properties" => {
+                let now = hive_tx::format_hive_utc_time(now_unix_secs());
+                json!({
+                    "head_block_number": 1000,
+                    "head_block_id": "000003e8aabbccdd00000000000000000000000000",
+                    "time": now,
+                    "last_irreversible_block_num": 980,
+                })
+            }
+            "condenser_api.get_account_history" => json!([]),
+            "condenser_api.broadcast_transaction_synchronous" => {
+                chain.broadcasts.fetch_add(1, Ordering::SeqCst);
+                chain.sent.lock().unwrap().push(req["params"].clone());
+                json!({})
+            }
+            _ => serde_json::Value::Null,
+        };
+        Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result })).into_response()
+    }
+
+    async fn mock_state(
+        liquid: Option<&str>,
+        intent_min_hive: &[u128],
+    ) -> (Arc<SharedState>, Arc<MockChain>, tempfile::TempDir) {
+        use sha2::Digest;
+        let chain = Arc::new(MockChain {
+            liquid: std::sync::Mutex::new(liquid.map(str::to_string)),
+            intents: intent_min_hive
+                .iter()
+                .enumerate()
+                .map(|(i, min_hive)| {
+                    serde_json::to_value(IntentRecord {
+                        intent_id: i as u64 + 1,
+                        seller: "alice".into(),
+                        token: "PIZZA".into(),
+                        sell_amount: 1_000,
+                        min_hive: *min_hive,
+                        solver: "mmbot".into(),
+                        fee_to: None,
+                        fee_bps: 0,
+                        created_block: 990,
+                        expiry_block: 1_100,
+                        status: hivedex_engine::IntentStatus::Open,
+                    })
+                    .unwrap()
+                })
+                .collect(),
+            broadcasts: Default::default(),
+            sent: Default::default(),
+            balances: Default::default(),
+            orders: Default::default(),
+            events: Default::default(),
+            candles: Default::default(),
+        });
+        let router = Router::new()
+            .route("/", post(mock_hive_rpc))
+            .route(
+                "/v1/status",
+                get(|| async { Json(json!({ "synced_block": 980, "blocks_behind": 0 })) }),
+            )
+            .route(
+                "/v1/intents",
+                get(|State(c): State<Arc<MockChain>>| async move {
+                    Json(json!({ "intents": c.intents }))
+                }),
+            )
+            .route(
+                "/v1/balances/{account}",
+                get(|State(c): State<Arc<MockChain>>| async move {
+                    match c.balances.lock().unwrap().clone() {
+                        Some(b) => Json(b).into_response(),
+                        None => StatusCode::BAD_GATEWAY.into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/v1/orders",
+                get(|State(c): State<Arc<MockChain>>| async move {
+                    Json(json!({ "orders": *c.orders.lock().unwrap(), "active_claims": [] }))
+                }),
+            )
+            .route(
+                "/v1/markets/{token}/candles",
+                get(|State(c): State<Arc<MockChain>>| async move {
+                    match c.candles.lock().unwrap().clone() {
+                        Some(candles) => Json(json!({ "candles": candles })).into_response(),
+                        None => StatusCode::BAD_GATEWAY.into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/v1/events",
+                get(|State(c): State<Arc<MockChain>>, req: Request| async move {
+                    let ours = req.uri().query().is_some_and(|q| q.contains("kind=order.filled"));
+                    let events = if ours { c.events.lock().unwrap().clone() } else { vec![] };
+                    Json(json!({ "events": events }))
+                }),
+            )
+            .with_state(chain.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(MmLedger::open(dir.path()).unwrap());
+        // 10 HIVE per 1 PIZZA (3 decimals), for up to 100 PIZZA.
+        ledger
+            .insert_limit_bid("PIZZA".into(), 3, 100_000, 1_000_000, 0, u64::MAX)
+            .unwrap();
+        let mut key_bytes = vec![0x80u8];
+        key_bytes.extend_from_slice(&[0x11; 32]);
+        let check = sha2::Sha256::digest(sha2::Sha256::digest(&key_bytes));
+        key_bytes.extend_from_slice(&check[..4]);
+        let active_key = HivePrivateKey::from_wif(&bs58::encode(key_bytes).into_string()).unwrap();
+
+        let st = Arc::new(SharedState {
+            account: "mmbot".into(),
+            config_path: None,
+            config_mtime: RwLock::new(None),
+            markets: RwLock::new(BTreeMap::new()),
+            toml_market_symbols: RwLock::new(BTreeSet::new()),
+            disabled_market_symbols: RwLock::new(BTreeSet::new()),
+            static_allowed_tokens: BTreeSet::new(),
+            allowed_tokens: RwLock::new(BTreeSet::from(["PIZZA".to_string()])),
+            allow_all_tokens: false,
+            fund_allowlist: BTreeSet::new(),
+            curve_enabled: false,
+            limit_bids_enabled: true,
+            buyback: None,
+            fee_sweeper: None,
+            profit_split: None,
+            dry_run: false,
+            auto_list_new_tokens: false,
+            auto_seed_hive_raw: 0,
+            auto_refund_failed_fills: false,
+            solver_url: String::new(),
+            global_max_single_buy_hive_raw: 0,
+            global_daily_cap_hive_raw: 0,
+            live_ladders: RwLock::new(BTreeMap::new()),
+            token_precisions: RwLock::new(BTreeMap::new()),
+            hive_per_mvests_cache: RwLock::new(None),
+            last_fund_scan_unix: RwLock::new(0),
+            fund_backfill_done: AtomicBool::new(false),
+            last_refund_scan_unix: RwLock::new(0),
+            last_token_sync_unix: RwLock::new(0),
+            last_dist_attempt_unix: RwLock::new(0),
+            last_l2_fee_sweep_unix: RwLock::new(0),
+            last_hive_forward_unix: RwLock::new(0),
+            last_announce_tokens: RwLock::new(Vec::new()),
+            last_announce_attempt_unix: RwLock::new(0),
+            sweep_solver_cooldowns: RwLock::new(BTreeMap::new()),
+            liquid_hive: RwLock::new(None),
+            last_poll_unix: AtomicU64::new(0),
+            ledger,
+            rpc_client: Client::new(),
+            hivedex_rpc_url: url.clone(),
+            hive: HiveBroadcaster::new(vec![url]).unwrap(),
+            active_key: Some(active_key),
+            auth_key_cache: RwLock::new(None),
+        });
+        (st, chain, dir)
+    }
+
+    async fn body_json(resp: Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// Quote a sale of `sell_amount` raw PIZZA (10 HIVE per whole token).
+    async fn quote(st: &Arc<SharedState>, sell_amount: u128) -> (StatusCode, serde_json::Value) {
+        let q = QuoteQuery {
+            token: Some("PIZZA".into()),
+            sell_amount: Some(sell_amount.to_string()),
+        };
+        body_json(quote_handler(State(st.clone()), Query(q)).await).await
+    }
+
+    async fn bids(st: &Arc<SharedState>) -> serde_json::Value {
+        let q = BidsQuery { token: None };
+        body_json(list_bids_handler(State(st.clone()), Query(q)).await).await.1["bids"].clone()
+    }
+
+    #[tokio::test]
+    async fn quotes_and_bids_never_exceed_liquid_hive() {
+        let (st, _chain, _dir) = mock_state(Some("0.706 HIVE"), &[]).await;
+        poll_once(&st).await.unwrap();
+
+        let (status, v) = quote(&st, 1_000).await; // 10.000 HIVE
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("liquid HIVE"), "{v}");
+        assert_eq!(quote(&st, 70).await.0, StatusCode::OK); // 0.700 HIVE
+
+        let listed = bids(&st).await;
+        assert_eq!(listed[0]["remaining_hive_raw"], "706");
+        assert_eq!(listed[0]["remaining_tokens_raw"], "70");
+    }
+
+    #[tokio::test]
+    async fn quotes_and_bids_are_withheld_while_the_balance_is_unknown() {
+        let (st, _chain, _dir) = mock_state(None, &[]).await;
+        poll_once(&st).await.unwrap();
+        assert_eq!(quote(&st, 70).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(bids(&st).await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_stale_balance_reading_is_not_quoted_against() {
+        let (st, _chain, _dir) = mock_state(Some("50.000 HIVE"), &[]).await;
+        let old = now_unix_secs() - LIQUID_HIVE_MAX_AGE_SECS - 1;
+        *st.liquid_hive.write().await = Some((50_000, old));
+        assert_eq!(spendable_hive_raw(&st).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_intent_above_liquid_hive_is_never_signed_or_charged() {
+        let (st, chain, _dir) = mock_state(Some("0.706 HIVE"), &[9_000]).await;
+        poll_once(&st).await.unwrap();
+        assert_eq!(chain.broadcasts.load(Ordering::SeqCst), 0);
+        assert!(st.ledger.pending_intent_fills().unwrap().is_empty());
+        assert_eq!(st.ledger.daily_spent_hive(&now_utc_date()).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_intent_is_signed_while_the_balance_is_unknown() {
+        let (st, chain, _dir) = mock_state(None, &[9_000]).await;
+        poll_once(&st).await.unwrap();
+        assert_eq!(chain.broadcasts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_affordable_intent_is_still_paid_and_its_hive_is_not_promised_twice() {
+        // The mock never confirms the broadcast, so the first fill stays pending and must keep
+        // its HIVE reserved against the second intent and against new quotes.
+        let (st, chain, _dir) = mock_state(Some("15.000 HIVE"), &[9_000, 9_000]).await;
+        poll_once(&st).await.unwrap();
+        assert_eq!(chain.broadcasts.load(Ordering::SeqCst), 1);
+        assert_eq!(spendable_hive_raw(&st).await, Some(6_000));
+        assert_eq!(quote(&st, 1_000).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    /// The whole bot against the mock chain, with balance pricing and "only sell at a profit" on:
+    /// 1,000 HIVE left, price 1.0, and 400 PIZZA in stock that cost 1.2 HIVE each.
+    async fn balance_market(balances_ok: bool) -> (Arc<SharedState>, Arc<MockChain>, tempfile::TempDir) {
+        let (mut st, chain, dir) = mock_state(Some("20000.000 HIVE"), &[900]).await;
+        {
+            let s = Arc::get_mut(&mut st).unwrap();
+            s.curve_enabled = true;
+            s.limit_bids_enabled = false;
+        }
+        for b in st.ledger.list_open_limit_bids(None, now_unix_secs()).unwrap() {
+            st.ledger.delete_limit_bid(b.bid_id).unwrap();
+        }
+        st.token_precisions.write().await.insert("PIZZA".into(), 3);
+        let file: config::MmFileConfig = toml::from_str(
+            r#"[[markets]]
+            symbol = "PIZZA"
+            initial_price_hive = 1.0
+            min_price_hive = 0.001
+            hive_budget = "1480.000"
+            token_budget = "10000000"
+            min_spread_bps = 75
+            max_single_buy_hive = "20.000"
+            daily_buy_cap_hive = "0"
+            balance_price_power = 3.0
+            sell_only_at_profit = true"#,
+        )
+        .unwrap();
+        let cfg = ResolvedMarketConfig::from_file_entry(&file.markets[0], &file.defaults).unwrap();
+        st.markets.write().await.insert("PIZZA".into(), cfg);
+        let mut ts = st.ledger.load_or_init_token_state("PIZZA", 1.0).unwrap();
+        ts.net_hive_spent_raw = 480_000;
+        st.ledger.save_token_state("PIZZA", &ts).unwrap();
+        if balances_ok {
+            *chain.balances.lock().unwrap() = Some(json!({ "balances": { "PIZZA": "100000" } }));
+        }
+        // An order from before the switch: right price, far too big.
+        chain.orders.lock().unwrap().push(json!({
+            "order_id": 7, "seller": "mmbot", "token": "PIZZA", "sell_total": "300000",
+            "sell_available": "300000", "sell_claimed": "0", "want_hive": "303000",
+            "min_fill_hive": "100", "created_block": 900, "expiry_block": 20_000, "status": "open",
+        }));
+        (st, chain, dir)
+    }
+
+    fn sent_ops(chain: &MockChain) -> String {
+        serde_json::to_string(&*chain.sent.lock().unwrap()).unwrap().replace('\\', "")
+    }
+
+    #[tokio::test]
+    async fn a_balance_priced_market_moves_only_with_its_own_fills_and_sales() {
+        let (st, chain, _dir) = balance_market(true).await;
+        poll_once(&st).await.unwrap();
+        let bought = st.ledger.load_or_init_token_state("PIZZA", 1.0).unwrap();
+        // 0.9 of 1,000 HIVE spent: 0.27% cheaper.
+        assert!((bought.fair_price_hive - 0.9973).abs() < 1e-4, "{}", bought.fair_price_hive);
+        // Stock on hand is booked at what is still to be earned back, the new batch at its price.
+        let lots = bought.balance.cost_lots.clone().unwrap();
+        assert_eq!(lots.values().map(|l| l.tokens_raw).sum::<u128>(), 400_000 + 997);
+        assert_eq!(lots.values().map(|l| l.hive_raw).sum::<u128>(), 480_000 + 900);
+        // The oversized order would sell 1.2 HIVE stock at 1.01: it is taken down, nothing replaces it.
+        assert!(sent_ops(&chain).contains(r#""op":"order.cancel","order_id":7"#), "{}", sent_ops(&chain));
+        assert!(!sent_ops(&chain).contains("order.create"));
+
+        // Someone buys 0.9 PIZZA from us at 1.11. Read twice, it counts once.
+        chain.events.lock().unwrap().push(json!({
+            "event_id": 5, "block_num": 981, "tx_id": "feed", "op_index": 0,
+            "details": { "seller": "mmbot", "token": "PIZZA", "hive_amount": "1000", "token_amount": "900" },
+        }));
+        for _ in 0..2 {
+            *st.last_fund_scan_unix.write().await = 0;
+            poll_once(&st).await.unwrap();
+        }
+        let sold = st.ledger.load_or_init_token_state("PIZZA", 1.0).unwrap();
+        assert!((sold.fair_price_hive - 1.0003).abs() < 1e-4, "{}", sold.fair_price_hive);
+        assert_eq!(sold.balance.unpriced_sales_raw, 0);
+        let lots = sold.balance.cost_lots.unwrap();
+        assert_eq!(lots.values().map(|l| l.tokens_raw).sum::<u128>(), 400_000 + 97);
+    }
+
+    #[tokio::test]
+    async fn stock_of_unknown_cost_is_not_booked_or_sold_while_the_balance_read_fails() {
+        let (st, chain, _dir) = balance_market(false).await;
+        poll_once(&st).await.unwrap();
+        let ts = st.ledger.load_or_init_token_state("PIZZA", 1.0).unwrap();
+        assert!(ts.balance.cost_lots.is_none(), "{:?}", ts.balance);
+        assert!(!sent_ops(&chain).contains("order.create"));
+        // The next good read books it.
+        *chain.balances.lock().unwrap() = Some(json!({ "balances": { "PIZZA": "100000" } }));
+        poll_once(&st).await.unwrap();
+        let ts = st.ledger.load_or_init_token_state("PIZZA", 1.0).unwrap();
+        assert!(ts.balance.cost_lots.is_some());
+    }
+
+    /// The sell orders the bot sent, as (price, tokens).
+    fn orders_sent(chain: &MockChain) -> Vec<(f64, u128)> {
+        let sent = chain.sent.lock().unwrap();
+        let mut found = Vec::new();
+        for tx in sent.iter() {
+            let ops = serde_json::to_value(tx).unwrap();
+            let mut stack = vec![&ops];
+            while let Some(v) = stack.pop() {
+                match v {
+                    serde_json::Value::Array(a) => stack.extend(a.iter().rev()),
+                    serde_json::Value::Object(o) => stack.extend(o.values()),
+                    serde_json::Value::String(text) if text.contains("order.create") => {
+                        let op: serde_json::Value = serde_json::from_str(text).unwrap();
+                        let n = |k: &str| op[k].as_str().unwrap().parse::<u128>().unwrap();
+                        found.push((n("want_hive") as f64 / n("sell_amount") as f64, n("sell_amount")));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn old_stock_is_posted_in_steps_and_left_alone_while_the_market_price_is_unknown() {
+        let candles = |price: f64| {
+            json!([{ "bucket_block": 970, "timestamp": "", "open": price, "high": price, "low": price,
+                "close": price, "volume_token": "100000", "volume_hive": "100000", "trades": 9 }])
+        };
+        // (market price, lowest price the 1.2 HIVE stock may go for)
+        for (market, from) in [(0.4, 1.209), (1.5, 1.5)] {
+            let (st, chain, _dir) = balance_market(true).await;
+            st.markets.write().await.get_mut("PIZZA").unwrap().stock_sell_power = Some(6.0);
+            *chain.balances.lock().unwrap() = Some(json!({ "balances": { "PIZZA": "400000" } }));
+            chain.orders.lock().unwrap().clear();
+
+            // No market price yet: nothing is posted.
+            poll_once(&st).await.unwrap();
+            assert!(orders_sent(&chain).is_empty());
+
+            *chain.candles.lock().unwrap() = Some(candles(market));
+            poll_once(&st).await.unwrap();
+            let posted = orders_sent(&chain);
+            // 2% of 400.997 tokens each, next to what the usual ladder offers.
+            let stock: Vec<_> = posted.iter().filter(|(_, tokens)| *tokens == 8_019).collect();
+            assert!((3..=5).contains(&stock.len()), "{posted:?}");
+            for (price, _) in &stock {
+                assert!((from..from * 1.03).contains(price), "market {market}: {posted:?}");
+            }
+
+            // The orders are on the book. A failed read, or nothing new, leaves them there.
+            for (i, (price, tokens)) in posted.iter().enumerate() {
+                chain.orders.lock().unwrap().push(json!({
+                    "order_id": 20 + i, "seller": "mmbot", "token": "PIZZA", "sell_total": tokens.to_string(),
+                    "sell_available": tokens.to_string(), "sell_claimed": "0",
+                    "want_hive": ((*price * *tokens as f64).round() as u128).to_string(),
+                    "min_fill_hive": "100", "created_block": 975, "expiry_block": 20_000, "status": "open",
+                }));
+            }
+            for c in [None, Some(candles(market)), None] {
+                *chain.candles.lock().unwrap() = c;
+                st.ledger.set_last_ask_reconcile_block("PIZZA", 0).unwrap();
+                poll_once(&st).await.unwrap();
+            }
+            assert!(!sent_ops(&chain).contains("order.cancel"), "{}", sent_ops(&chain));
+        }
     }
 }

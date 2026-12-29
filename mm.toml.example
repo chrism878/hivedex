@@ -51,6 +51,23 @@ circuit_breaker_15m_hive = "12.500"  # Pause buys for 5m if >12.5 HIVE dumped in
 post_ask_ladder = true
 post_bid_ladder = true
 
+# Optional balance pricing (per market, off by default), so a budget lasts without a daily limit:
+# the bot's price falls by about 3% (for a power of 3) for every 1% of its HIVE it spends and rises
+# the same way when it sells, and both ladders are sized to match. If the market halves, it keeps 79%
+# of its HIVE. While on, trades of others, hp_adaptive_floor and min_price_hive do not move the price.
+# It only rises through sales, so use it where the bot has tokens in stock. All other caps still apply.
+# balance_price_power = 3.0        # 1 = spends most, 10 = most careful (0 or absent = off)
+
+# Optional: never offer tokens for less than the bot paid for them (+ min_spread_bps), counted per
+# batch. Stock from before it was turned on is booked at the HIVE this market still has out; after
+# moving tokens out of the account, turn it off and on again to recount.
+# sell_only_at_profit = true
+
+# Optional, needs the two settings above: also sell stock that is large next to the HIVE budget, 10% of
+# it at a time. The price starts just above cost, rises as the stock sells and is never below the
+# traded average of the last 24 hours. Bids stay below these orders.
+# stock_sell_power = 6.0           # At 6: +12% once half is sold, +47% at 90%. Lower = steeper (0 = off)
+
 # Optional HP-Delegation Fair Launch adaptive pricing:
 # Dynamically updates fair price every poll cycle from live delegated HP,
 # exact curve daily emissions, circulating supply, and remaining HIVE budget.
